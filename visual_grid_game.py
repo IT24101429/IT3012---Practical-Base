@@ -1,20 +1,7 @@
 # visual_grid_game.py
 import random
 import tkinter as tk
-
-# --- Orientation model -------------------------------------------------
-# The agent now has a heading, and moves/senses relative to it (like a
-# robot vacuum), instead of teleporting on absolute Up/Down/Left/Right
-# commands. This is what lets get_percept() stay purely local:
-# "is there a wall in front of me" no longer requires knowing where
-# "me" is on the grid.
-DIRECTIONS = ['Up', 'Right', 'Down', 'Left']  # clockwise order
-DIRECTION_VECTORS = {
-    'Up': (0, 1),
-    'Right': (1, 0),
-    'Down': (0, -1),
-    'Left': (-1, 0),
-}
+from agent import SearchAgent
 
 
 class VisualGridHuntGame:
@@ -23,34 +10,14 @@ class VisualGridHuntGame:
     def __init__(self, width=10, height=10, num_food=10, num_opponents=2, custom_walls=None):
         self.width = width
         self.height = height
-        self.agent_pos = [0, 0]  # Starting position (x, y) - ground truth, kept by the ENVIRONMENT only
-        self.facing = 'Up'       # Ground truth heading - the agent is not told this coordinate either
-
-        self._num_food = num_food
-        self._num_opponents = num_opponents
+        self.agent_pos = [0, 0]  # Starting position (x, y)
+        self.current_direction = "Up"
 
         if custom_walls is not None:
             self.walls = set(custom_walls)
         else:
-            # A near-enclosed 5x5 room with a SINGLE one-cell doorway at
-            # (3, 1). This is deliberately adversarial for a pure
-            # left-turn-on-wall reflex rule: verified by simulation, a
-            # SimpleReflexAgent that ends up inside this room revisits a
-            # (position, heading) it has already seen within ~1-7 steps
-            # every time, i.e. it cycles instead of finding the one exit.
-            # A ModelBasedAgent placed in the same room reliably escapes
-            # through the doorway in ~12 steps because it can tell which
-            # neighbouring cells it hasn't tried yet. See TRAP_ROOM_START
-            # below to drop an agent straight into this room for Step 1.2/1.3.
-            self.walls = {
-                (1, 1), (1, 2), (1, 3), (1, 4), (1, 5),
-                (2, 1), (2, 5),
-                (3, 5),
-                (4, 1), (4, 5),
-                (5, 1), (5, 2), (5, 3), (5, 4), (5, 5),
-                # (3, 1) is intentionally left open -- the room's only door.
-                (8, 8), (8, 7), (7, 8),
-            }
+            # Generate some default scattered walls for a larger grid
+            self.walls = {(2, 2), (2, 3), (5, 5), (6, 5), (3, 7)}
 
         # Dynamically generate random food positions avoiding walls and agent start
         self.food_positions = set()
@@ -60,22 +27,6 @@ class VisualGridHuntGame:
             pos_tuple = (fx, fy)
             if pos_tuple != (0, 0) and pos_tuple not in self.walls:
                 self.food_positions.add(pos_tuple)
-        # Guarantee at least one food item inside the U-trap so the failure
-        # mode in Step 1.2 is actually reachable/enticing.
-        self.food_positions.add((3, 3))
-
-        # Generate toxic traps
-        self.toxic_traps = set()
-        while len(self.toxic_traps) < 4:
-            tx = random.randint(0, self.width - 1)
-            ty = random.randint(0, self.height - 1)
-            trap = (tx, ty)
-            if (
-                trap != (0, 0)
-                and trap not in self.walls
-                and trap not in self.food_positions
-            ):
-                self.toxic_traps.add(trap)
 
         # Generate adversarial opponents
         self.opponents = []
@@ -86,111 +37,85 @@ class VisualGridHuntGame:
             if tuple(op_pos) != (0, 0) and tuple(op_pos) not in self.walls and tuple(op_pos) not in self.food_positions:
                 self.opponents.append(op_pos)
 
-        self.score = 0
-        self.steps = 0
-        self.collision = False
+        # Traps
+        self.toxic_traps = set()    #Set of toxic traps
+        num_traps = 5
 
-    def reset(self):
-        """Re-roll food/toxin/opponent layout and put the agent back at the
-        start, keeping the same walls, so two different agents can be
-        compared on a fresh run without changing the map."""
-        self.agent_pos = [0, 0]
-        self.facing = 'Up'
-        self.score = 0
-        self.steps = 0
-        self.collision = False
-
-        self.food_positions = set()
-        while len(self.food_positions) < self._num_food:
-            fx = random.randint(0, self.width - 1)
-            fy = random.randint(0, self.height - 1)
-            pos_tuple = (fx, fy)
-            if pos_tuple != (0, 0) and pos_tuple not in self.walls:
-                self.food_positions.add(pos_tuple)
-        self.food_positions.add((3, 3))
-
-        self.toxic_traps = set()
-        while len(self.toxic_traps) < 4:
+        while len(self.toxic_traps) < num_traps:    # Generate random traps
             tx = random.randint(0, self.width - 1)
-            ty = random.randint(0, self.height - 1)
-            trap = (tx, ty)
-            if trap != (0, 0) and trap not in self.walls and trap not in self.food_positions:
-                self.toxic_traps.add(trap)
+            fy = random.randint(0, self.height - 1)
+            traps_pos = (tx, fy)
 
-        self.opponents = []
-        while len(self.opponents) < self._num_opponents:
-            ox = random.randint(0, self.width - 1)
-            oy = random.randint(0, self.height - 1)
-            op_pos = [ox, oy]
-            if tuple(op_pos) != (0, 0) and tuple(op_pos) not in self.walls and tuple(op_pos) not in self.food_positions:
-                self.opponents.append(op_pos)
+            # Check if the Trap spot is Safe
+            if traps_pos != (0,0) and traps_pos not in self.walls and traps_pos not in self.food_positions:
+                self.toxic_traps.add(traps_pos)
 
-    # ------------------------------------------------------------------
-    # PARTIAL OBSERVABILITY: get_percept() used to hand back agent_pos and
-    # opponent_positions verbatim (full global state). Now it only reports
-    # booleans about the single cell the agent occupies and the single
-    # cell it is facing -- exactly what an on-board sensor could plausibly
-    # report in the real world.
-    # ------------------------------------------------------------------
+
+        self.score = 0
+        self.steps = 0
+        self.collision = False
+
     def get_percept(self) -> dict:
-        ax, ay = self.agent_pos
-        dx, dy = DIRECTION_VECTORS[self.facing]
-        ahead = (ax + dx, ay + dy)
+        x, y = self.agent_pos
 
-        out_of_bounds = not (0 <= ahead[0] < self.width and 0 <= ahead[1] < self.height)
-        wall_ahead = out_of_bounds or (ahead in self.walls)
+        # Determine the cell ahead
+        direction =  self.current_direction
 
-        pos_tuple = tuple(self.agent_pos)
+        if direction == "Up":
+            ahead = (x, y + 1)
 
-        # Opponents are still not given as coordinates -- only "is one
-        # touching me right now", which a bump/proximity sensor could do.
-        opponent_adjacent = any(
-            abs(op[0] - ax) + abs(op[1] - ay) <= 1 for op in self.opponents
-        )
+        elif direction == "Down":
+            ahead = (x, y - 1)
+
+        elif direction == "Left":
+            ahead = (x - 1, y)
+
+        elif direction == "Right":
+            ahead = (x + 1, y)
+
+        is_out_of_bounds = ahead[0] < 0 or ahead[0] >= self.width or ahead[1] < 0 or ahead[1] >= self.height #Check if the cell ahead is out of bounds
+        is_wall = (ahead in self.walls) or is_out_of_bounds
+
 
         return {
-            'wall_ahead': wall_ahead,                       # local: cell I'm facing is blocked/off-grid
-            'food_here': pos_tuple in self.food_positions,   # local: food on my current square
-            'toxin_here': pos_tuple in self.toxic_traps,     # local: standing on a toxic tile
-            'opponent_adjacent': opponent_adjacent,          # local: an opponent is touching/next to me
-            'facing': self.facing,                            # the agent may know its own heading, not its (x, y)
-            'collision': self.collision,
-            'score': self.score,
-            'remaining_food': len(self.food_positions),
-        }
-
-    def _rotate(self, step: int):
-        idx = DIRECTIONS.index(self.facing)
-        self.facing = DIRECTIONS[(idx + step) % 4]
+            "wall_ahead": is_wall,
+            "food_here": tuple(self.agent_pos) in self.food_positions,
+            "trap_here": tuple(self.agent_pos) in self.toxic_traps,
+            "collision": self.collision,
+            'grid_size': (self.width, self.height),
+            'walls': list(self.walls),
+            'all_food': list(self.food_positions)
+            }
 
     def execute_action(self, action: str):
         self.steps += 1
+        new_pos = list(self.agent_pos)
 
-        if action == 'turn_left':
-            self._rotate(-1)
-        elif action == 'turn_right':
-            self._rotate(1)
-        elif action == 'move_forward':
-            dx, dy = DIRECTION_VECTORS[self.facing]
-            target = (self.agent_pos[0] + dx, self.agent_pos[1] + dy)
-            out_of_bounds = not (0 <= target[0] < self.width and 0 <= target[1] < self.height)
-            if out_of_bounds or target in self.walls:
-                self.score -= 5  # bumped into a wall / the edge of the grid
-            else:
-                self.agent_pos = [target[0], target[1]]
-        elif action == 'suck':
-            pos_tuple = tuple(self.agent_pos)
-            if pos_tuple in self.food_positions:
-                self.food_positions.remove(pos_tuple)
-                self.score += 20
-            else:
-                self.score -= 1  # sucked on an empty square
+        if action in ['Up', 'Down', 'Left', 'Right']:
+            self.current_direction = action
 
-        # Passive toxin damage: hurts every step you stand on the tile.
-        if tuple(self.agent_pos) in self.toxic_traps:
+        if action == 'Up':
+            new_pos[1] = min(self.height - 1, new_pos[1] + 1)
+        elif action == 'Down':
+            new_pos[1] = max(0, new_pos[1] - 1)
+        elif action == 'Left':
+            new_pos[0] = max(0, new_pos[0] - 1)
+        elif action == 'Right':
+            new_pos[0] = min(self.width - 1, new_pos[0] + 1)
+
+        if tuple(new_pos) in self.walls:
+            self.score -= 5
+        else:
+            self.agent_pos = new_pos
+
+        tuple_pos = tuple(self.agent_pos)
+        if tuple_pos in self.food_positions:
+            self.food_positions.remove(tuple_pos)
+            self.score += 20
+
+        if tuple_pos in self.toxic_traps: # Apply penalty for stepping on a toxic trap
             self.score -= 15
 
-        # Opponents wander randomly, same as before.
         for op in self.opponents:
             move = random.choice(['Up', 'Down', 'Left', 'Right', 'Stay'])
             if move == 'Up' and op[1] < self.height - 1:
@@ -209,129 +134,45 @@ class VisualGridHuntGame:
     def is_done(self) -> bool:
         return len(self.food_positions) == 0 or self.steps >= 60 or self.collision
 
-
-# ==========================================================================
-# Step 1.2: The Simple Reflex Agent (Implementation & Failure)
-#
-# Strictly IF-THEN. No __init__, no memory of any kind -- every decision is
-# a pure function of the current percept. Because it can't remember which
-# cells it has already visited, this agent is exactly the kind of "wall
-# follower" that gets caught bouncing forever inside a U-shaped pocket:
-#   wall ahead -> turn_left -> (new) wall ahead -> turn_left -> ... forever.
-# ==========================================================================
 class SimpleReflexAgent:
-    def sense_and_act(self, percept: dict) -> str:
-        if percept['food_here']:
-            return 'suck'
-        elif percept['wall_ahead']:
-            return 'turn_left'
+    def sense_and_act(self,percept):
+        if percept["food_here"]:
+            return "suck"
+
+        elif percept["wall_ahead"]:
+            return "Left"
+
         else:
-            return 'move_forward'
+            return "Up"
 
-
-# ==========================================================================
-# Step 1.3: The Model-Based Agent (Memory & State)
-#
-# The percept still never reveals absolute (x, y) -- so to have any state
-# worth keeping, the agent must build its own internal model by dead
-# reckoning: starting from an assumed origin/heading, it updates its
-# *believed* position and heading every step from (last_action, whether
-# that action succeeded), then remembers which believed cells it has
-# already visited. That memory is what lets it recognize "I've been here
-# before, this is a loop" and pick a different way out, instead of
-# repeating the same left turn forever.
-# ==========================================================================
 class ModelBasedAgent:
     def __init__(self):
-        self.pos = (0, 0)          # believed position (relative to where it woke up)
-        self.facing = 'Up'         # believed heading
-        self.visited = {(0, 0)}    # memory: believed cells already visited
-        self.last_action = None
-        self.last_wall_ahead = False
+        self.visited_cells = set()
+        self.last_action = "Up"
 
-    def _left_of(self, heading):
-        return DIRECTIONS[(DIRECTIONS.index(heading) - 1) % 4]
+    def sense_and_act(self, percept):
+        if percept["food_here"]:
+            return "suck"
 
-    def _right_of(self, heading):
-        return DIRECTIONS[(DIRECTIONS.index(heading) + 1) % 4]
-
-    def _cell_towards(self, heading):
-        dx, dy = DIRECTION_VECTORS[heading]
-        return (self.pos[0] + dx, self.pos[1] + dy)
-
-    def sense_and_act(self, percept: dict) -> str:
-        # --- 1. Transition model: update belief state from the last action ---
-        if self.last_action == 'turn_left':
-            self.facing = self._left_of(self.facing)
-        elif self.last_action == 'turn_right':
-            self.facing = self._right_of(self.facing)
-        elif self.last_action == 'move_forward' and not self.last_wall_ahead:
-            self.pos = self._cell_towards(self.facing)
-
-        self.visited.add(self.pos)
-
-        # --- 2. Memory-augmented IF-THEN rules ---
-        if percept['food_here']:
-            action = 'suck'
-        elif percept['wall_ahead']:
-            left_cell = self._cell_towards(self._left_of(self.facing))
-            right_cell = self._cell_towards(self._right_of(self.facing))
-
-            if right_cell not in self.visited:
-                action = 'turn_right'
-            elif left_cell not in self.visited:
-                action = 'turn_left'
-            else:
-                # Both neighbours already explored (a dead-end/pocket) --
-                # keep rotating so we eventually face back the way we came.
-                action = 'turn_right'
+        if percept["wall_ahead"]:
+            self.visited_cells.add(self.last_action)
+            if "Up" in self.visited_cells:
+                action = "Right"
+            if "Right" in self.visited_cells:
+                action = "Down"
+            if "Down" in self.visited_cells:
+                action = "Left"
+            if "Left" in self.visited_cells:
+                action = "Up"
+                
         else:
-            ahead_cell = self._cell_towards(self.facing)
-            if ahead_cell in self.visited:
-                # Don't blindly retrace steps -- peel off toward an
-                # unexplored side if one exists.
-                left_cell = self._cell_towards(self._left_of(self.facing))
-                action = 'turn_left' if left_cell not in self.visited else 'move_forward'
-            else:
-                action = 'move_forward'
+            action = self.last_action
 
-        # --- 3. Remember this step for the next update ---
+            self.visited_cells.clear() 
+
         self.last_action = action
-        self.last_wall_ahead = percept['wall_ahead']
         return action
 
-
-# Drop an agent here (inside the walled room, facing the back wall) to
-# reliably reproduce Step 1.2's "trapped in a corner" failure and Step
-# 1.3's "finds the alternate path out" success -- see run_console_demo().
-TRAP_ROOM_START = {'pos': (2, 2), 'facing': 'Up'}
-
-
-def run_console_demo(steps=25):
-    """Headless (no tkinter window) demonstration for Steps 1.2 and 1.3:
-    drop each agent at TRAP_ROOM_START, inside the walled room, and print
-    what it does every step so you can see the SimpleReflexAgent cycle
-    forever while the ModelBasedAgent finds the door and leaves."""
-    for label, AgentClass in [("SimpleReflexAgent", SimpleReflexAgent), ("ModelBasedAgent", ModelBasedAgent)]:
-        print(f"\n--- {label} ---")
-        env = VisualGridHuntGame(width=10, height=10, num_food=0, num_opponents=0)
-        env.food_positions = set()  # remove distractions for this demo
-        env.agent_pos = list(TRAP_ROOM_START['pos'])
-        env.facing = TRAP_ROOM_START['facing']
-        agent = AgentClass()
-        seen_states = set()
-
-        for i in range(steps):
-            percept = env.get_percept()
-            action = agent.sense_and_act(percept)
-            env.execute_action(action)
-            state = (tuple(env.agent_pos), env.facing)
-            repeat_tag = "  <-- repeats a state already seen (looping)" if state in seen_states else ""
-            seen_states.add(state)
-            print(f"  step {i+1:2d}: action={action:<12} -> pos={tuple(env.agent_pos)} facing={env.facing}{repeat_tag}")
-            if env.agent_pos[1] == 0:  # escaped through the door at row y=1 into y=0
-                print("  Escaped the room!")
-                break
 
 
 class GridGameGUI:
@@ -357,18 +198,9 @@ class GridGameGUI:
         self.label = tk.Label(root, text="Score: 0 | Steps: 0", font=("Arial", 14))
         self.label.pack(pady=10)
 
-        btn_frame = tk.Frame(root)
-        btn_frame.pack(pady=5)
-
-        self.reflex_btn = tk.Button(btn_frame, text="Run Simple Reflex Agent",
-                                    command=lambda: self.run_agent(SimpleReflexAgent()),
-                                    font=("Arial", 12), bg="#000066", fg="white")
-        self.reflex_btn.grid(row=0, column=0, padx=5)
-
-        self.model_btn = tk.Button(btn_frame, text="Run Model-Based Agent",
-                                   command=lambda: self.run_agent(ModelBasedAgent()),
-                                   font=("Arial", 12), bg="#065f46", fg="white")
-        self.model_btn.grid(row=0, column=1, padx=5)
+        self.btn = tk.Button(root, text="Start Simulation", command=self.run_loop, font=("Arial", 12), bg="#000066",
+                             fg="white")
+        self.btn.pack(pady=5)
 
         self.draw_grid()
 
@@ -397,18 +229,6 @@ class GridGameGUI:
             self.canvas.create_oval(x1, y1, x1 + self.cell_size * 0.5, y1 + self.cell_size * 0.5, fill="#f59e0b",
                                     outline="#d97706")
 
-        for tx, ty in self.env.toxic_traps:
-            offset = self.cell_size * 0.25
-            x1 = tx * self.cell_size + offset
-            y1 = (self.env.height - 1 - ty) * self.cell_size + offset
-            self.canvas.create_rectangle(
-                x1,
-                y1,
-                x1 + self.cell_size * 0.5,
-                y1 + self.cell_size * 0.5,
-                fill="purple"
-            )
-
         for ox, oy in self.env.opponents:
             offset = self.cell_size * 0.2
             x1 = ox * self.cell_size + offset
@@ -416,34 +236,39 @@ class GridGameGUI:
             self.canvas.create_rectangle(x1, y1, x1 + self.cell_size * 0.6, y1 + self.cell_size * 0.6, fill="#990000",
                                          outline="#7a0000")
 
+
+        for tx, ty in self.env.toxic_traps:
+            x1 = tx * self.cell_size
+            y1 = (self.env.height - 1 - ty) * self.cell_size
+            x2 = x1 + self.cell_size
+            y2 = y1 + self.cell_size
+            self.canvas.create_polygon(
+                x1 + (x2-x1)/2, y1 + 5,     
+                x2 - 5, y1 + (y2-y1)/2,       
+                x1 + (x2-x1)/2, y2 - 5,      
+                x1 + 5, y1 + (y2-y1)/2,      
+                fill="#9333ea", outline="#581c87", width=2
+            )
+
         ax, ay = self.env.agent_pos
         offset = self.cell_size * 0.15
         x1 = ax * self.cell_size + offset
         y1 = (self.env.height - 1 - ay) * self.cell_size + offset
-        cx = x1 + self.cell_size * 0.35
-        cy = y1 + self.cell_size * 0.35
         self.canvas.create_oval(x1, y1, x1 + self.cell_size * 0.7, y1 + self.cell_size * 0.7, fill="#000066",
                                 outline="#1e3a8a")
 
-        # Facing indicator: a short line from the agent's centre pointing
-        # the way it's heading, so you can actually see turn_left/right
-        # working during the simulation.
-        fdx, fdy = DIRECTION_VECTORS[self.env.facing]
-        self.canvas.create_line(cx, cy, cx + fdx * self.cell_size * 0.4, cy - fdy * self.cell_size * 0.4,
-                                fill="#facc15", width=3)
+    
 
-    def run_agent(self, agent):
-        """Reset the environment (same walls, fresh food/toxin layout) and
-        let the given agent (SimpleReflexAgent or ModelBasedAgent) drive
-        the simulation via sense -> act -> execute."""
-        self.env.reset()
-        self.reflex_btn.config(state="disabled")
-        self.model_btn.config(state="disabled")
+    def run_loop(self):
+        self.btn.config(state="disabled")
+
+        agent = SearchAgent() 
 
         def step():
             if not self.env.is_done():
-                percept = self.env.get_percept()
-                action = agent.sense_and_act(percept)
+                # agent = SimpleReflexAgent()
+                current_percept = self.env.get_percept()
+                action = agent.sense_and_act(current_percept)
                 self.env.execute_action(action)
 
                 self.draw_grid()
@@ -452,20 +277,16 @@ class GridGameGUI:
             else:
                 end_text = f"Collision! Game Over! Final Score: {self.env.score}" if self.env.collision else f"Finished! Final Score: {self.env.score}"
                 self.label.config(text=end_text)
-                self.reflex_btn.config(state="normal")
-                self.model_btn.config(state="normal")
+                self.btn.config(state="normal")
 
         step()
 
 
-if __name__ == "__main__":
-    import sys
 
-    if "--console-demo" in sys.argv:
-        # No GUI/tkinter needed -- run: python visual_grid_game.py --console-demo
-        run_console_demo()
-    else:
-        root = tk.Tk()
-        # Try a larger grid size like 12x12 with 15 food and 3 opponents!
-        app = GridGameGUI(root, width=12, height=12, num_food=15, num_opponents=0)
-        root.mainloop()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    # Try a larger grid size like 12x12 with 15 food and 3 opponents!
+    app = GridGameGUI(root, width=12, height=12, num_food=15, num_opponents=0)
+    root.mainloop()
+
